@@ -1,0 +1,162 @@
+name: Verify import-v2 row checks for issue 11117
+'on':
+  push:
+    branches: ['verify/greptimedb-11117-data']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_NET_RETRY: '4'
+  RUST_MIN_STACK: '8388608'
+  RUST_BACKTRACE: '1'
+jobs:
+  style:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e30be0b1c11126a8a2cbd9e4fa3025c4bbfcfc51
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "e30be0b1c11126a8a2cbd9e4fa3025c4bbfcfc51"
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Check the candidate against current upstream main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD
+          git diff --binary 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD > "$RUNNER_TEMP/pr.patch"
+          git fetch --no-tags --depth=1 https://github.com/GreptimeTeam/greptimedb.git refs/heads/main
+          git rev-parse FETCH_HEAD
+          git worktree add --detach "$RUNNER_TEMP/upstream" FETCH_HEAD
+          git -C "$RUNNER_TEMP/upstream" apply --check "$RUNNER_TEMP/pr.patch"
+      - run: make fmt-check
+      - uses: korandoru/hawkeye@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-shear@1.13.4
+          fallback: none
+      - run: make check-udeps
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            task: tests
+          - os: windows-2022
+            task: tests
+          - os: ubuntu-24.04
+            task: clippy
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: e30be0b1c11126a8a2cbd9e4fa3025c4bbfcfc51
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "e30be0b1c11126a8a2cbd9e4fa3025c4bbfcfc51"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@3.23.4
+      - if: runner.os == 'Windows'
+        uses: KyleMayes/install-llvm-action@v1
+        with:
+          version: '14.0'
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - run: rustc -Vv
+      - name: Check the CLI with Clippy
+        if: matrix.task == 'clippy'
+        run: cargo clippy --locked -p cli --all-targets --all-features -- -D warnings
+      - name: Run focused dry-run tests
+        if: matrix.task == 'tests'
+        run: |
+          cargo test --locked -p cli --lib -- data::import_v2::preflight::tests:: data::schema_diff::tests:: data::import_v2::command::tests::dry_run_
+      - name: Run CLI tests
+        if: matrix.task == 'tests'
+        run: cargo test --locked -p cli --lib
+      - if: matrix.task == 'tests' && runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run CLI package tests with nextest
+        if: matrix.task == 'tests' && runner.os == 'Linux'
+        run: cargo nextest run --locked -p cli
+      - name: Build standalone and CLI
+        if: matrix.task == 'tests' && runner.os == 'Linux'
+        run: cargo build --locked -p cmd --bin greptime --no-default-features
+      - name: Verify dry runs against populated, empty and shared Metric tables
+        if: matrix.task == 'tests' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/debug/greptime"
+          cd "$RUNNER_TEMP"
+          printf 'enable_telemetry = false\n' > standalone.toml
+          "$bin" standalone start --config-file standalone.toml --data-home "$PWD/store" --http-addr 127.0.0.1:4000 >server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          addr=127.0.0.1:4000
+          sql() {
+            curl -fsS "http://$addr/v1/sql" --data-urlencode "sql=$1" | jq -e 'if .error or (.output | not) then error(tostring) else .output[0] end'
+          }
+          for i in {1..90}; do
+            if sql 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          sql 'SELECT 1' || { tail -60 server.log; exit 1; }
+          sql 'CREATE DATABASE preflight'
+          sql 'CREATE TABLE preflight.normal (ts TIMESTAMP TIME INDEX, val DOUBLE)'
+          sql 'CREATE TABLE preflight.empty (ts TIMESTAMP TIME INDEX, val DOUBLE)'
+          sql "CREATE TABLE preflight.events (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH (append_mode='true')"
+          sql "CREATE TABLE preflight.phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH(physical_metric_table='', append_mode='true')"
+          sql "CREATE TABLE preflight.cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH(on_physical_table='phy')"
+          sql "CREATE TABLE preflight.idle (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH(on_physical_table='phy')"
+          sql 'INSERT INTO preflight.normal VALUES(1000,1.0)'
+          sql 'INSERT INTO preflight.events VALUES(1000,1.0)'
+          sql "INSERT INTO preflight.cpu (ts,val,host) VALUES(1000,1.0,'h')"
+          snapshot() {
+            local folder="$1"
+            shift
+            "$bin" cli data export-v2 create --addr "$addr" --to "file://$PWD/$folder" --schemas preflight --no-proxy --progress never "$@"
+          }
+          snapshot data_snapshot
+          snapshot ddl_snapshot --schema-only
+          dry() {
+            "$bin" cli data import-v2 --addr "$1" --from "file://$PWD/$2" --schemas preflight --dry-run --state-path "$PWD/state.json" --no-proxy --timeout 10s --progress never
+            test ! -e state.json
+          }
+          counts() {
+            for name in normal events cpu idle empty; do
+              sql "SELECT COUNT(*) FROM preflight.$name" | jq -ce '.records.rows[0][0]'
+            done
+          }
+          counts >before
+          dry "$addr" data_snapshot | tee data.txt
+          grep -F 'Target table "preflight"."events" already contains data: append mode' data.txt
+          grep -F 'Target table "preflight"."cpu" already contains data: append mode' data.txt
+          grep -F 'Existing data in "preflight": 1 non-append table.' data.txt
+          test "$(grep -c '^-- Target table ' data.txt)" = 2
+          if grep -F 'checks skipped' data.txt; then exit 1; fi
+          dry "$addr" ddl_snapshot | tee ddl.txt
+          if grep -E '^-- (Existing data in|Target table )|checks skipped' ddl.txt; then exit 1; fi
+          dry 127.0.0.1:1 data_snapshot | tee offline.txt
+          grep -F 'preflight -> COPY DATABASE FROM' offline.txt
+          grep -F 'Target schema and data checks skipped' offline.txt
+          counts >after
+          diff -u before after
