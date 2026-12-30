@@ -42,6 +42,10 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/upstream" FETCH_HEAD
           git -C "$RUNNER_TEMP/upstream" apply --check "$RUNNER_TEMP/pr.patch"
       - run: make fmt-check
+      - name: Check Snafu usage and imports
+        run: |
+          python3 scripts/check-snafu.py
+          python3 scripts/check-super-imports.py
       - uses: korandoru/hawkeye@v5
       - uses: taiki-e/install-action@v2
         with:
