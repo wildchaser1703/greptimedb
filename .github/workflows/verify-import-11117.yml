@@ -32,6 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git show -s --format=%B HEAD | grep -Fx "Signed-off-by: $(git show -s --format='%an <%ae>' HEAD)"
           git diff --stat 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD
           git diff --exit-code 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD -- .github
           test "$(git rev-parse HEAD^)" = "74c7f060946eebfcbbb1fab426e14f510e7e722e"
