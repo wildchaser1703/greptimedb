@@ -130,7 +130,7 @@ jobs:
           sql 'SELECT 1' || { tail -60 server.log; exit 1; }
           sql 'CREATE DATABASE preflight'
           sql 'CREATE TABLE preflight.normal (ts TIMESTAMP TIME INDEX, val DOUBLE)'
-          sql 'CREATE TABLE preflight.empty (ts TIMESTAMP TIME INDEX, val DOUBLE)'
+          sql 'CREATE TABLE preflight.empty_rows (ts TIMESTAMP TIME INDEX, val DOUBLE)'
           sql "CREATE TABLE preflight.events (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH (append_mode='true')"
           sql "CREATE TABLE preflight.phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH(physical_metric_table='', append_mode='true')"
           sql "CREATE TABLE preflight.cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH(on_physical_table='phy')"
@@ -141,28 +141,32 @@ jobs:
           snapshot() {
             local folder="$1"
             shift
-            "$bin" cli data export-v2 create --addr "$addr" --to "file://$PWD/$folder" --schemas preflight --no-proxy --progress never "$@"
+            "$bin" cli data export-v2 create --addr "$addr" --to "file://$PWD/store/copy/$folder" --schemas preflight --no-proxy --progress never "$@"
           }
           snapshot data_snapshot
           snapshot ddl_snapshot --schema-only
           dry() {
-            "$bin" cli data import-v2 --addr "$1" --from "file://$PWD/$2" --schemas preflight --dry-run --state-path "$PWD/state.json" --no-proxy --timeout 10s --progress never
+            "$bin" cli data import-v2 --addr "$1" --from "file://$PWD/store/copy/$2" --schemas preflight --dry-run --state-path "$PWD/state.json" --no-proxy --timeout 10s --progress never
             test ! -e state.json
           }
           counts() {
-            for name in normal events cpu idle empty; do
+            for name in normal events cpu idle empty_rows; do
               sql "SELECT COUNT(*) FROM preflight.$name" | jq -ce '.records.rows[0][0]'
             done
           }
           counts >before
+          printf '1\n1\n1\n0\n0\n' >expected
+          diff -u expected before
           dry "$addr" data_snapshot | tee data.txt
+          grep -F 'preflight -> COPY DATABASE FROM' data.txt
           grep -F 'Target table "preflight"."events" already contains data: append mode' data.txt
           grep -F 'Target table "preflight"."cpu" already contains data: append mode' data.txt
           grep -F 'Existing data in "preflight": 1 non-append table.' data.txt
           test "$(grep -c '^-- Target table ' data.txt)" = 2
           if grep -F 'checks skipped' data.txt; then exit 1; fi
           dry "$addr" ddl_snapshot | tee ddl.txt
-          if grep -E '^-- (Existing data in|Target table )|checks skipped' ddl.txt; then exit 1; fi
+          grep -F 'CREATE TABLE' ddl.txt
+          if grep -E '^-- (Existing data in|Target table )|checks skipped|COPY DATABASE FROM' ddl.txt; then exit 1; fi
           dry 127.0.0.1:1 data_snapshot | tee offline.txt
           grep -F 'preflight -> COPY DATABASE FROM' offline.txt
           grep -F 'Target schema and data checks skipped' offline.txt
