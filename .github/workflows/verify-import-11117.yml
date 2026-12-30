@@ -32,6 +32,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git diff --stat 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD
+          git diff --exit-code 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD -- .github
+          test "$(git rev-parse HEAD^)" = "74c7f060946eebfcbbb1fab426e14f510e7e722e"
           git diff --check 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD
           git diff --binary 74c7f060946eebfcbbb1fab426e14f510e7e722e HEAD > "$RUNNER_TEMP/pr.patch"
           git fetch --no-tags --depth=1 https://github.com/GreptimeTeam/greptimedb.git refs/heads/main
@@ -80,6 +83,7 @@ jobs:
           version: '14.0'
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - run: rustc -Vv
+      - run: cargo -V
       - name: Check the CLI with Clippy
         if: matrix.task == 'clippy'
         run: cargo clippy --locked -p cli --all-targets --all-features -- -D warnings
